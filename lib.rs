@@ -2875,7 +2875,7 @@ struct SpotifyPanel;
    description: "Full Spotify player with Floating/Dialog/Page display modes, search (songs & albums), album art, playlists with covers, synced lyrics, and anti-glitch sliders",
    version: "0.10.2",
    min_sunbird: "2026.12.27.1829",
-   author: "SPIDER",
+   author: "SPIDER & Security camera",
 )]
 impl Plugin for SpotifyPanel {
    async fn init() -> Result<(), String> {

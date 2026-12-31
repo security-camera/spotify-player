@@ -1,9 +1,9 @@
 # spotify-panel
 
-Full Spotify player plugin for [Sunbird](https://github.com/sunbird-tools/sunbird) (Discord Phoenix) by **SPIDER**.
+A full Spotify player plugin for [Sunbird](https://github.com/sunbird-tools/sunbird) (Discord Phoenix) by **SPIDER** & **Security camera**.
 
 ## Features
-- Search songs & albums directly inside the panel (top 5 songs & 5 albums, unified scroll)
+- Search songs & albums directly inside the panel (top 5 songs & 5 albums, unified scrolling)
 - Album art, transport controls (shuffle, prev, play/pause, next, repeat), mute & volume
 - Anti-glitch seek & volume sliders
 - Synced lyrics viewer
@@ -18,25 +18,25 @@ The refresh token is stored through Sunbird's `secrets` interface. If the system
 
 ## Playlist setup
 
-1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app. The app owner needs Spotify Premium.
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app. The app owner needs **Spotify Premium**.
 2. Add this redirect URI exactly: `http://127.0.0.1:8888/callback`
 3. Select **Web API** and save the app.
 4. Copy the app's **Client ID**. The client secret is not needed.
 5. In Discord, open the plugin settings and paste it into **Spotify Client ID**.
-6. Open the panel, go to the playlists tab and press **Connect Spotify**.
+6. Open the panel, go to the **Playlists** tab and click **Connect Spotify**.
 7. Allow access in the browser. The next page will fail to load, which is expected.
-8. Copy the whole address from the address bar, paste it into the panel and press **Finish sign-in**.
+8. Copy the full address from the address bar, paste it into the panel and press **Finish sign-in**.
 
 The address contains a one-time sign-in code, so don't share it.
 
 ## Requirements
-- Sunbird `2026.12.27.1829` or newer, on desktop
+- Sunbird `2026.12.27.1829` or newer, desktop only
 
 ## Install
 Build the plugin, then open Discord through Sunbird, go to **Settings → Sunbird** and install `spotify-panel.wasm` from a file.
 
 ## Build
-You need the [Sunbird repository](https://github.com/sunbird-tools/sunbird), which is not included here, and [Binaryen](https://github.com/WebAssembly/binaryen) (`wasm-opt` on `PATH`).
+You need the [Sunbird repository](https://github.com/sunbird-tools/sunbird) and [Binaryen](https://github.com/WebAssembly/binaryen) (`wasm-opt` on `PATH`).
 
 1. Clone Sunbird.
 2. Place this directory under `plugins/spotify-panel/`.
@@ -51,3 +51,7 @@ The Rust toolchain is selected by `plugins/rust-toolchain.toml`.
 
 ## Known limitations
 - Very large playlists create thousands of UI elements and may freeze Discord.
+
+## Credits
+[youssefzedan1973-dot](https://github.com/youssefzedan1973-dot) - main plugin (panel, track search, playback)
+[security-camera](https://github.com/security-camera) - playlists (Spotify connection, visualization)
