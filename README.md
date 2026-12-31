@@ -54,4 +54,5 @@ The Rust toolchain is selected by `plugins/rust-toolchain.toml`.
 
 ## Credits
 [youssefzedan1973-dot](https://github.com/youssefzedan1973-dot) - main plugin (panel, track search, playback)
+
 [security-camera](https://github.com/security-camera) - playlists (Spotify connection, visualization)
