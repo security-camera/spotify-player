@@ -1,3 +1,5 @@
+mod auth;
+
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -48,9 +50,26 @@ use sunbird::plugin::{
       open_page,
       set_floating_panel,
       toast,
+      Panel,
+      PanelButton,
+      PanelProgress,
+      UserPanel,
+      add_user_panel,
    },
+   secrets,
 };
 use sunbird_sdk::Slot;
+
+use auth::url_encode;
+
+const SECRET_NAME: &str = "spotify-refresh";
+const TAG_CONNECT: u32 = 117;
+const TAG_CODE_INPUT: u32 = 118;
+const TAG_CODE_SUBMIT: u32 = 119;
+const TAG_DISCONNECT: u32 = 120;
+const TAG_FINISH_AUTH: u32 = 9;
+const TAG_START_AUTH: u32 = 10;
+const TAG_SIGN_OUT: u32 = 11;
 
 const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 
@@ -122,6 +141,20 @@ enum ButtonLocation {
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "miniPlayer",
+      title = "Mini player above account bar",
+      description = "Cover, track, progress and controls above Mute and Deafen, also while the panel is minimized or closed",
+      default = true
+   )]
+   mini_player: bool,
+   #[setting(
+      key = "spotifyClientId",
+      title = "Spotify Client ID",
+      description = "Needed for playlists. Create an app at developer.spotify.com with redirect URI http://127.0.0.1:8888/callback",
+      default = ""
+   )]
+   client_id: String,
    #[setting(
       key = "buttonLocation",
       title = "Toggle button location",
@@ -429,6 +462,16 @@ struct State {
    search_error: String,
 
    pending_action: Option<PendingAction>,
+
+   // Own Spotify sign-in, used for playlists and Liked Songs only
+   own_token: Option<String>,
+   own_token_exp_ms: u64,
+   own_refreshing: bool,
+   signed_in: bool,
+   auth_verifier: String,
+   auth_state: String,
+   auth_paste: String,
+   lib_error: String,
 }
 
 impl Default for State {
@@ -478,6 +521,14 @@ impl Default for State {
          search_albums: Vec::new(),
          search_error: String::new(),
          pending_action: None,
+         own_token: None,
+         own_token_exp_ms: 0,
+         own_refreshing: false,
+         signed_in: false,
+         auth_verifier: String::new(),
+         auth_state: String::new(),
+         auth_paste: String::new(),
+         lib_error: String::new(),
       }
    }
 }
@@ -500,19 +551,6 @@ fn truncate(s: &str, max_chars: usize) -> String {
    }
    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
    out.push('…');
-   out
-}
-
-fn url_encode(s: &str) -> String {
-   let mut out = String::with_capacity(s.len());
-   for b in s.bytes() {
-      match b {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-            out.push(b as char);
-         },
-         _ => out.push_str(&format!("%{b:02X}")),
-      }
-   }
    out
 }
 
@@ -727,6 +765,208 @@ async fn spotify_api(
       return Ok((res.status, json));
    }
    Err("Spotify rejected the token".to_owned())
+}
+
+// ---- Own Spotify sign-in ----
+
+fn client_id() -> String {
+   Options::load().client_id.trim().to_owned()
+}
+
+/// The stored refresh token, if it belongs to the Client ID in the settings.
+async fn stored_refresh() -> Option<String> {
+   let saved = secrets::get(SECRET_NAME.to_owned()).await.ok()??;
+   let (id, token) = saved.split_once('\n')?;
+   (id == client_id()).then(|| token.to_owned())
+}
+
+async fn token_request(form: String) -> Result<(u16, JsonValue), String> {
+   let res = http_fetch(HttpRequest {
+      method: HttpMethod::Post,
+      url: "https://accounts.spotify.com/api/token".to_owned(),
+      headers: vec![("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned())],
+      body: Some(form.into_bytes()),
+   })
+   .await
+   .map_err(|e| format!("http error: {e:?}"))?;
+   let json = std::str::from_utf8(&res.body)
+      .ok()
+      .and_then(JsonValue::parse)
+      .ok_or_else(|| format!("Spotify sign-in HTTP {}", res.status))?;
+   Ok((res.status, json))
+}
+
+async fn keep_tokens(json: &JsonValue) -> Result<String, String> {
+   let access = json
+      .get("access_token")
+      .and_then(|v| v.text())
+      .ok_or("Spotify returned no access token")?;
+   let ttl = json.get("expires_in").and_then(|v| v.unsigned()).unwrap_or(3600);
+   if let Some(refresh) = json.get("refresh_token").and_then(|v| v.text())
+      && secrets::set(SECRET_NAME.to_owned(), format!("{}\n{refresh}", client_id()))
+         .await
+         .is_err()
+   {
+      toast("Could not save the Spotify sign-in in the system keyring");
+   }
+   STATE.with_borrow_mut(|s| {
+      s.own_token = Some(access.clone());
+      s.own_token_exp_ms = now() + ttl.saturating_sub(60) * 1000;
+      s.signed_in = true;
+   });
+   Ok(access)
+}
+
+async fn refresh_own_token() -> Result<String, String> {
+   let Some(refresh) = stored_refresh().await else {
+      STATE.with_borrow_mut(|s| s.signed_in = false);
+      return Err("Press Connect Spotify to load your playlists".to_owned());
+   };
+   let (status, json) = token_request(format!(
+      "grant_type=refresh_token&refresh_token={}&client_id={}",
+      url_encode(&refresh),
+      url_encode(&client_id())
+   ))
+   .await?;
+   if status == 200 {
+      return keep_tokens(&json).await;
+   }
+   let code = json.get("error").and_then(|v| v.text()).unwrap_or_default();
+   if code == "invalid_grant" {
+      let _ = secrets::delete(SECRET_NAME.to_owned()).await;
+      STATE.with_borrow_mut(|s| s.signed_in = false);
+      return Err("Spotify sign-in expired, connect again".to_owned());
+   }
+   Err(format!("Spotify sign-in error {status}: {code}"))
+}
+
+async fn own_token(force: bool) -> Result<String, String> {
+   // Spotify rotates refresh tokens, so only one refresh may run at a time.
+   while STATE.with_borrow(|s| s.own_refreshing) {
+      sleep(100).await;
+   }
+   let cached = STATE.with_borrow(|s| s.own_token.clone().filter(|_| now() < s.own_token_exp_ms));
+   if !force && let Some(t) = cached {
+      return Ok(t);
+   }
+   STATE.with_borrow_mut(|s| s.own_refreshing = true);
+   let result = refresh_own_token().await;
+   STATE.with_borrow_mut(|s| s.own_refreshing = false);
+   result
+}
+
+/// GET with the own sign-in when a Client ID is set, else with Discord's token.
+async fn library_get(path: &str) -> Result<JsonValue, String> {
+   if client_id().is_empty() {
+      return match spotify_api(HttpMethod::Get, path, None).await? {
+         (200, Some(data)) => Ok(data),
+         (status, data) => Err(format!(
+            "{}. Set a Spotify Client ID in the plugin settings",
+            explain_status(status, data.as_ref())
+         )),
+      };
+   }
+   for attempt in 0..2 {
+      let token = own_token(attempt > 0).await?;
+      let res = http_fetch(HttpRequest {
+         method: HttpMethod::Get,
+         url: format!("{SPOTIFY_API}{path}"),
+         headers: vec![("Authorization".to_owned(), format!("Bearer {token}"))],
+         body: None,
+      })
+      .await
+      .map_err(|e| format!("http error: {e:?}"))?;
+      if res.status == 401 && attempt == 0 {
+         continue;
+      }
+      let json = std::str::from_utf8(&res.body).ok().and_then(JsonValue::parse);
+      return match (res.status, json) {
+         (200, Some(data)) => Ok(data),
+         (status, data) => Err(explain_status(status, data.as_ref())),
+      };
+   }
+   Err("Spotify rejected the token".to_owned())
+}
+
+fn set_lib_error(message: String) {
+   STATE.with_borrow_mut(|s| {
+      s.lib_error = message;
+      s.lists_ver += 1;
+   });
+   render_panel(false);
+}
+
+async fn start_auth() {
+   let id = client_id();
+   if id.is_empty() {
+      set_lib_error("Set a Spotify Client ID in the plugin settings first".to_owned());
+      return;
+   }
+   // Discord's Spotify token is secret and random, which makes it a good seed.
+   let seed = match get_token(false).await {
+      Ok(token) => token,
+      Err(err) => return set_lib_error(err),
+   };
+   let verifier = auth::derive(&format!("verifier:{}:{seed}", now()));
+   let state = auth::derive(&format!("state:{}:{seed}", now()));
+   let url = auth::authorize_url(&id, &verifier, &state);
+   STATE.with_borrow_mut(|s| {
+      s.auth_verifier = verifier;
+      s.auth_state = state;
+      s.auth_paste.clear();
+   });
+   if sunbird::plugin::http::open_url(&url).is_err() {
+      return set_lib_error("Could not open the browser".to_owned());
+   }
+   set_lib_error(String::new());
+}
+
+async fn finish_auth() {
+   let (pasted, verifier, state) =
+      STATE.with_borrow(|s| (s.auth_paste.clone(), s.auth_verifier.clone(), s.auth_state.clone()));
+   if verifier.is_empty() {
+      return;
+   }
+   let code = match auth::code_from_redirect(&pasted, &state) {
+      Ok(code) => code,
+      Err(err) => return set_lib_error(err.to_owned()),
+   };
+   let form = format!(
+      "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={verifier}",
+      url_encode(&code),
+      url_encode(auth::REDIRECT_URI),
+      url_encode(&client_id())
+   );
+   let result = match token_request(form).await {
+      Ok((200, json)) => keep_tokens(&json).await.map(|_| ()),
+      Ok((status, json)) => Err(format!(
+         "Spotify sign-in error {status}: {}",
+         json.get("error_description").and_then(|v| v.text()).unwrap_or_default()
+      )),
+      Err(err) => Err(err),
+   };
+   match result {
+      Ok(()) => {
+         STATE.with_borrow_mut(|s| {
+            s.auth_verifier.clear();
+            s.auth_state.clear();
+            s.auth_paste.clear();
+         });
+         load_playlists().await;
+      },
+      Err(err) => set_lib_error(err),
+   }
+}
+
+async fn sign_out() {
+   let _ = secrets::delete(SECRET_NAME.to_owned()).await;
+   STATE.with_borrow_mut(|s| {
+      s.own_token = None;
+      s.signed_in = false;
+      s.lists.clear();
+      s.lists_loaded = false;
+   });
+   set_lib_error("Disconnected".to_owned());
 }
 
 fn explain_status(status: u16, data: Option<&JsonValue>) -> String {
@@ -1011,6 +1251,7 @@ async fn load_playlists() {
          return false;
       }
       s.lists_loading = true;
+      s.lib_error.clear();
       s.lists_ver += 1;
       true
    });
@@ -1026,16 +1267,21 @@ async fn load_playlists() {
       total: 0,
    }];
 
+   // The cached token counts too, in case the system keyring is unavailable.
+   let signed_in = !client_id().is_empty()
+      && (stored_refresh().await.is_some()
+         || STATE.with_borrow(|s| s.own_token.is_some() && now() < s.own_token_exp_ms));
+   STATE.with_borrow_mut(|s| s.signed_in = signed_in);
+   let mut error = String::new();
+
    let mut offset = 0u64;
-   while offset < 150 {
-      let Ok((200, Some(data))) = spotify_api(
-         HttpMethod::Get,
-         &format!("/me/playlists?limit=50&offset={offset}"),
-         None,
-      )
-      .await
-      else {
-         break;
+   loop {
+      let data = match library_get(&format!("/me/playlists?limit=50&offset={offset}")).await {
+         Ok(data) => data,
+         Err(err) => {
+            error = err;
+            break;
+         },
       };
       let Some(items) = data.get("items").map(|v| v.items()) else {
          break;
@@ -1056,7 +1302,8 @@ async fn load_playlists() {
             .unwrap_or_else(|| "Playlist".to_owned());
          let image = pick_image(p.get("images").as_ref());
          let total = p
-            .get("tracks")
+            .get("items")
+            .or_else(|| p.get("tracks"))
             .and_then(|t| t.get("total"))
             .and_then(|v| v.unsigned())
             .unwrap_or(0);
@@ -1077,6 +1324,7 @@ async fn load_playlists() {
       s.lists = entries;
       s.lists_loading = false;
       s.lists_loaded = true;
+      s.lib_error = error;
       s.lists_ver += 1;
    });
    render_panel(false);
@@ -1100,70 +1348,40 @@ async fn load_tracks_for(idx: usize) {
    });
    render_panel(false);
 
+   let own = !client_id().is_empty();
+   let (base, limit, field) = match &entry.kind {
+      PlaylistKind::Liked => ("/me/tracks?".to_owned(), 50, "track"),
+      // New apps must use /items (50 per page); Discord's app still serves /tracks.
+      PlaylistKind::Playlist { id, .. } if own => {
+         (format!("/playlists/{id}/items?additional_types=track&"), 50, "item")
+      },
+      PlaylistKind::Playlist { id, .. } => (format!("/playlists/{id}/tracks?"), 100, "track"),
+   };
    let mut out = Vec::new();
-   match entry.kind {
-      PlaylistKind::Liked => {
-         let mut off = 0u64;
-         while off < 100 {
-            let Ok((200, Some(data))) = spotify_api(
-               HttpMethod::Get,
-               &format!("/me/tracks?limit=50&offset={off}"),
-               None,
-            )
-            .await
-            else {
-               break;
-            };
-            let Some(items) = data.get("items").map(|v| v.items()) else {
-               break;
-            };
-            if items.is_empty() {
-               break;
-            }
-            for it in &items {
-               let Some(t) = it.get("track") else { continue };
-               if let Some(te) = parse_track(&t) {
-                  out.push(te);
-               }
-            }
-            if data.get("next").and_then(|v| v.text()).is_none() {
-               break;
-            }
-            off += 50;
+   let mut off = 0u64;
+   loop {
+      let data = match library_get(&format!("{base}limit={limit}&offset={off}")).await {
+         Ok(data) => data,
+         Err(err) => {
+            toast(&err);
+            break;
+         },
+      };
+      let Some(items) = data.get("items").map(|v| v.items()) else {
+         break;
+      };
+      for it in &items {
+         let Some(t) = it.get(field).or_else(|| it.get("track")) else {
+            continue;
+         };
+         if let Some(te) = parse_track(&t) {
+            out.push(te);
          }
-      },
-      PlaylistKind::Playlist { id, .. } => {
-         let mut off = 0u64;
-         while off < 200 {
-            let Ok((200, Some(data))) = spotify_api(
-               HttpMethod::Get,
-               &format!(
-                  "/playlists/{id}/tracks?limit=100&offset={off}&fields=items(track(uri,name,artists(name),album(images))),next"
-               ),
-               None,
-            )
-            .await
-            else {
-               break;
-            };
-            let Some(items) = data.get("items").map(|v| v.items()) else {
-               break;
-            };
-            if items.is_empty() {
-               break;
-            }
-            for it in &items {
-               let Some(t) = it.get("track") else { continue };
-               if let Some(te) = parse_track(&t) {
-                  out.push(te);
-               }
-            }
-            if data.get("next").and_then(|v| v.text()).is_none() {
-               break;
-            }
-            off += 100;
-         }
-      },
+      }
+      if items.is_empty() || data.get("next").and_then(|v| v.text()).is_none() {
+         break;
+      }
+      off += limit;
    }
 
    STATE.with_borrow_mut(|s| {
@@ -1625,6 +1843,82 @@ fn swap_playlists(p: &mut PanelHandles, new_node: Node) {
    }
    p.playlists_slot.insert(&new_node, None);
    p.playlists_body = Some(new_node);
+}
+
+thread_local! {
+   /// The mini player and what it last drew, so unchanged state is not sent again.
+   static MINI: RefCell<Option<(UserPanel, String)>> = const { RefCell::new(None) };
+}
+
+// Plugins are not told when a floating panel is minimized, so this stays up whenever
+// there is a track.
+fn update_mini_player() {
+   let enabled = Options::load().mini_player;
+   let track = STATE.with_borrow(|s| {
+      s.player.as_ref().filter(|p| enabled && !p.name.is_empty()).map(|p| {
+         (
+            p.name.clone(),
+            p.artists.clone(),
+            p.image.clone(),
+            p.current_pos(),
+            p.duration_ms,
+            p.playing,
+            p.shuffle,
+            p.repeat.clone(),
+            p.volume == Some(0),
+         )
+      })
+   });
+   let key = match &track {
+      Some(t) => format!("{:?}", (&t.0, &t.1, &t.2, t.3 / 1000, t.4, t.5, t.6, &t.7, t.8)),
+      None => String::new(),
+   };
+   MINI.with_borrow_mut(|mini| {
+      let Some((panel, last)) = mini else {
+         return;
+      };
+      if *last == key {
+         return;
+      }
+      let view = track.map(|(name, artists, image, pos, duration, playing, shuffle, repeat, muted)| {
+         let button = |tag, label: &str, svg: &str, active| PanelButton {
+            tag,
+            label: label.to_owned(),
+            icon: Some(Icon::Svg(svg.to_owned())),
+            active,
+         };
+         Panel {
+            image,
+            title: name,
+            subtitle: artists,
+            progress: Some(PanelProgress {
+               value: if duration > 0 { pos as f32 / duration as f32 } else { 0.0 },
+               start: fmt_ms(pos),
+               end: fmt_ms(duration),
+            }),
+            buttons: vec![
+               button(TAG_SHUFFLE, "Shuffle", ICON_SHUFFLE, shuffle),
+               button(TAG_PREV, "Previous", ICON_PREV, false),
+               button(
+                  TAG_PLAY_PAUSE,
+                  if playing { "Pause" } else { "Play" },
+                  if playing { ICON_PAUSE } else { ICON_PLAY },
+                  false,
+               ),
+               button(TAG_NEXT, "Next", ICON_NEXT, false),
+               button(
+                  TAG_REPEAT,
+                  "Repeat",
+                  if repeat == "track" { ICON_REPEAT_ONE } else { ICON_REPEAT },
+                  repeat != "off",
+               ),
+               button(TAG_MUTE, if muted { "Unmute" } else { "Mute" }, ICON_VOLUME, muted),
+            ],
+         }
+      });
+      panel.update(view.as_ref());
+      *last = key;
+   });
 }
 
 fn render_panel(force: bool) {
@@ -2111,6 +2405,74 @@ fn render_lyrics_tab(force: bool, lyrics_ver: u64, lyric_idx: Option<usize>) {
    });
 }
 
+fn small_button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
+   Node::create(
+      tag,
+      &Component::Button(Button {
+         label: label.to_owned(),
+         icon: None,
+         style,
+         active: false,
+         disabled: false,
+      }),
+   )
+}
+
+/// Sign-in row(s) and the last playlist error.
+fn add_account_controls(col: &Node) {
+   let (error, signed_in, waiting, paste) = STATE.with_borrow(|s| {
+      (s.lib_error.clone(), s.signed_in, !s.auth_verifier.is_empty(), s.auth_paste.clone())
+   });
+   if !error.is_empty()
+      && let Ok(n) = txt(error, TextStyle::Muted, Some(0xFFFF_6E6E))
+   {
+      col.insert(&n, None);
+   }
+   if client_id().is_empty() {
+      if let Ok(n) = txt(
+         "For private playlists, set a Spotify Client ID in the plugin settings".to_owned(),
+         TextStyle::Muted,
+         None,
+      ) {
+         col.insert(&n, None);
+      }
+      return;
+   }
+   if signed_in {
+      if let Ok(b) = small_button(TAG_DISCONNECT, "Disconnect Spotify", ButtonStyle::Ghost) {
+         col.insert(&b, None);
+      }
+      return;
+   }
+   if let Ok(b) = small_button(TAG_CONNECT, "Connect Spotify", ButtonStyle::Primary) {
+      col.insert(&b, None);
+   }
+   if !waiting {
+      return;
+   }
+   if let Ok(n) = txt(
+      "Allow access, then paste the address of the page that fails to load".to_owned(),
+      TextStyle::Muted,
+      None,
+   ) {
+      col.insert(&n, None);
+   }
+   if let Ok(input) = Node::create(
+      TAG_CODE_INPUT,
+      &Component::Input(Input {
+         initial: paste,
+         placeholder: "http://127.0.0.1:8888/callback?code=…".to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) {
+      col.insert(&input, None);
+   }
+   if let Ok(b) = small_button(TAG_CODE_SUBMIT, "Finish sign-in", ButtonStyle::Primary) {
+      col.insert(&b, None);
+   }
+}
+
 fn render_playlists_tab(
    force: bool,
    view: ListView,
@@ -2331,6 +2693,8 @@ fn render_playlists_tab(
             col.insert(&hdr, None);
          }
 
+         add_account_controls(&col);
+
          let Ok(scroll) = Node::create(
             TAG_STATIC,
             &Component::Column(stack(Space::Xs, Align::Stretch)),
@@ -2381,8 +2745,10 @@ fn render_playlists_tab(
                   }
                   let sub = if e.total > 0 {
                      format!("{} songs", e.total)
-                  } else {
+                  } else if matches!(e.kind, PlaylistKind::Liked) {
                      "Saved songs".to_owned()
+                  } else {
+                     "Playlist".to_owned()
                   };
                   if let Ok(sub_n) = txt(sub, TextStyle::Muted, None) {
                      meta.insert(&sub_n, None);
@@ -2507,7 +2873,8 @@ struct SpotifyPanel;
    settings: Options,
    grants: [discord_read, http],
    description: "Full Spotify player with Floating/Dialog/Page display modes, search (songs & albums), album art, playlists with covers, synced lyrics, and anti-glitch sliders",
-   version: "0.9.1",
+   version: "0.10.2",
+   min_sunbird: "2026.12.27.1829",
    author: "SPIDER",
 )]
 impl Plugin for SpotifyPanel {
@@ -2517,6 +2884,10 @@ impl Plugin for SpotifyPanel {
          s.saved_pos = saved;
       });
       remount_toggle_btn()?;
+      match add_user_panel(None) {
+         Ok(panel) => MINI.set(Some((panel, String::new()))),
+         Err(err) => toast(&format!("Mini player unavailable: {}", err.name())),
+      }
 
       if Options::load().auto_open {
          open_panel();
@@ -2534,6 +2905,7 @@ impl Plugin for SpotifyPanel {
                   poll_player().await;
                }
                render_panel(false);
+               update_mini_player();
                sleep(400).await;
             }
          },
@@ -2600,6 +2972,9 @@ impl Plugin for SpotifyPanel {
          TAG_LOAD_LISTS => load_playlists().await,
          TAG_LOAD_TRACKS => load_tracks_for(id as usize).await,
          TAG_LOAD_LYRICS => load_lyrics().await,
+         TAG_START_AUTH => start_auth().await,
+         TAG_FINISH_AUTH => finish_auth().await,
+         TAG_SIGN_OUT => sign_out().await,
          TAG_SEARCH_REQ => run_search().await,
          TAG_ACTION_CMD => {
             let act = STATE.with_borrow_mut(|s| s.pending_action.take());
@@ -2748,6 +3123,16 @@ impl Plugin for SpotifyPanel {
             STATE.with_borrow_mut(|s| s.list_view = ListView::Lists);
             render_panel(true);
          },
+         (TAG_CONNECT, Event::Press) => defer(TAG_START_AUTH, 0),
+         (TAG_CODE_INPUT, Event::Input(val)) => {
+            STATE.with_borrow_mut(|s| s.auth_paste = val);
+         },
+         (TAG_CODE_INPUT, Event::Submit(val)) => {
+            STATE.with_borrow_mut(|s| s.auth_paste = val);
+            defer(TAG_FINISH_AUTH, 0);
+         },
+         (TAG_CODE_SUBMIT, Event::Press) => defer(TAG_FINISH_AUTH, 0),
+         (TAG_DISCONNECT, Event::Press) => defer(TAG_SIGN_OUT, 0),
          (TAG_REFRESH_LISTS, Event::Press) => {
             STATE.with_borrow_mut(|s| s.lists_loaded = false);
             defer(TAG_LOAD_LISTS, 0);

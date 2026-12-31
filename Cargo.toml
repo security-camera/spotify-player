@@ -1,11 +1,13 @@
 [package]
 name              = "spotify-panel"
-version           = "0.9.1"
+version           = "0.10.2"
 edition.workspace = true
 publish.workspace = true
 
 [lib]
 crate-type = [ "cdylib" ]
+path = "lib.rs"
 
 [dependencies]
 sunbird-sdk = { workspace = true }
+sha2        = "0.10"
