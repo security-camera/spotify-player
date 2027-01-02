@@ -22,22 +22,9 @@ A full Spotify player plugin for [Sunbird](https://github.com/sunbird-tools/sunb
 - Daily Mix and Release Radar, found automatically when Spotify allows it
 - Play a mix, or open it to see its songs. If Spotify hides the full list, the panel shows the current and next songs while the mix plays
 
-## Spotify Free and Premium
-
-| Feature | Free | Premium |
-|---|---|---|
-| See the current song, album art and progress | ✅ | ✅ |
-| Synced lyrics | ✅ | ✅ |
-| Search songs and albums | ✅ | ✅ |
-| Find mixes | ✅ | ✅ |
-| Start a song, album, playlist or mix from the panel | ❌ | ✅ |
-| Play/pause, previous, next, seek, shuffle, repeat, volume, mute (also in the mini player) | ❌ | ✅ |
-| Create your own Spotify app (Client ID) | ❌ | ✅ |
-| Playlists, Liked Songs, likes and playlist editing | ⚠️ With someone else's app | ✅ |
-
-**Using a Free account with someone else's app:** a Premium user can add you under **User Management** in their app (up to 5 users), and you enter their Client ID in the plugin settings. This setup has not been tested with this plugin. The app stops working if its owner's Premium ends.
-
-Playback control also needs an active Spotify device, such as the desktop or mobile app.
+## Requirements
+- Sunbird `2026.12.27.1829` or newer, desktop only
+- **Spotify premium account** connected with discord
 
 ## Accounts
 Playback and search use the Spotify account connected to Discord. Playlists, Liked Songs, likes and playlist editing need a separate Spotify sign-in, because Discord's token does not give access to them. Sign in with the same account.
@@ -56,9 +43,6 @@ The refresh token is stored through Sunbird's `secrets` interface. If the system
 8. Copy the full address from the address bar, paste it into the panel and press **Finish sign-in**.
 
 The address contains a one-time sign-in code, so don't share it.
-
-## Requirements
-- Sunbird `2026.12.27.1829` or newer, desktop only
 
 ## Install
 
