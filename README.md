@@ -20,7 +20,6 @@ A full Spotify player plugin for [Sunbird](https://github.com/sunbird-tools/sunb
 
 **Recommendations**
 - Daily Mix and Release Radar, found automatically when Spotify allows it
-- **+ Add by link** for a mix that was not found
 - Play a mix, or open it to see its songs. If Spotify hides the full list, the panel shows the current and next songs while the mix plays
 
 ## Spotify Free and Premium
