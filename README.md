@@ -73,12 +73,6 @@ You need the [Sunbird repository](https://github.com/sunbird-tools/sunbird) and 
 
 The Rust toolchain is selected by `plugins/rust-toolchain.toml`.
 
-## Releasing a change
-1. Raise the version in `Cargo.toml` and `lib.rs`.
-2. Build, and copy `out/spotify-panel.wasm` to the repository root.
-3. Run `python update-external.py`.
-4. Commit the sources, `spotify-panel.wasm` and `external.json` together.
-
 ## Known limitations
 - Spotify hides the contents of its own mixes from new apps, so a mix may be missing or show only the queue.
 - Very large playlists create thousands of UI elements and may freeze Discord.
