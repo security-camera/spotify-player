@@ -30,7 +30,7 @@ A full Spotify player plugin for [Sunbird](https://github.com/sunbird-tools/sunb
 | See the current song, album art and progress | ✅ | ✅ |
 | Synced lyrics | ✅ | ✅ |
 | Search songs and albums | ✅ | ✅ |
-| Find mixes and add them by link | ✅ | ✅ |
+| Find mixes | ✅ | ✅ |
 | Start a song, album, playlist or mix from the panel | ❌ | ✅ |
 | Play/pause, previous, next, seek, shuffle, repeat, volume, mute (also in the mini player) | ❌ | ✅ |
 | Create your own Spotify app (Client ID) | ❌ | ✅ |
