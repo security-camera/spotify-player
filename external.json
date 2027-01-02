@@ -1,0 +1,11 @@
+[
+  {
+    "name": "spotify-panel",
+    "version": "0.13.2",
+    "description": "Full Spotify player with Floating/Dialog/Page display modes, search (songs & albums), album art, playlists with covers, synced lyrics, and anti-glitch sliders",
+    "platform": "desktop",
+    "format": "wasm",
+    "url": "spotify-panel.wasm",
+    "sha256": "dc4004c176e22691f064f8f03468116c0d99d2745823bfce8a2755fa87397d58"
+  }
+]

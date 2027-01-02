@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
-pub const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-library-read";
+pub const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-private playlist-modify-public";
 
 pub fn url_encode(s: &str) -> String {
    let mut out = String::with_capacity(s.len());

@@ -1,4 +1,6 @@
 mod auth;
+mod manage;
+mod recs;
 
 use std::cell::RefCell;
 
@@ -144,7 +146,7 @@ struct Options {
    #[setting(
       key = "miniPlayer",
       title = "Mini player above account bar",
-      description = "Cover, track, progress and controls above Mute and Deafen, also while the panel is minimized or closed",
+      description = "Cover, track, progress and controls above Mute and Deafen, after the player is closed",
       default = true
    )]
    mini_player: bool,
@@ -302,6 +304,8 @@ struct LyricLine {
 
 #[derive(Clone, Debug)]
 struct PlaylistEntry {
+   owner: String,
+   collaborative: bool,
    kind: PlaylistKind,
    name: String,
    image: Option<String>,
@@ -960,6 +964,7 @@ async fn finish_auth() {
 
 async fn sign_out() {
    let _ = secrets::delete(SECRET_NAME.to_owned()).await;
+   manage::forget();
    STATE.with_borrow_mut(|s| {
       s.own_token = None;
       s.signed_in = false;
@@ -1262,6 +1267,8 @@ async fn load_playlists() {
 
    let mut entries = vec![PlaylistEntry {
       kind: PlaylistKind::Liked,
+      owner: String::new(),
+      collaborative: false,
       name: "Liked Songs".to_owned(),
       image: None,
       total: 0,
@@ -1309,6 +1316,8 @@ async fn load_playlists() {
             .unwrap_or(0);
          entries.push(PlaylistEntry {
             kind: PlaylistKind::Playlist { id, uri },
+            owner: p.get("owner").and_then(|o| o.get("id")).and_then(|v| v.text()).unwrap_or_default(),
+            collaborative: p.get("collaborative").and_then(|v| v.boolean()).unwrap_or(false),
             name,
             image,
             total,
@@ -1320,6 +1329,9 @@ async fn load_playlists() {
       offset += 50;
    }
 
+   if error.is_empty() {
+      manage::load_me().await;
+   }
    STATE.with_borrow_mut(|s| {
       s.lists = entries;
       s.lists_loading = false;
@@ -1348,6 +1360,8 @@ async fn load_tracks_for(idx: usize) {
    });
    render_panel(false);
 
+   manage::opened(&entry);
+   recs::clear_note();
    let own = !client_id().is_empty();
    let (base, limit, field) = match &entry.kind {
       PlaylistKind::Liked => ("/me/tracks?".to_owned(), 50, "track"),
@@ -1850,10 +1864,9 @@ thread_local! {
    static MINI: RefCell<Option<(UserPanel, String)>> = const { RefCell::new(None) };
 }
 
-// Plugins are not told when a floating panel is minimized, so this stays up whenever
-// there is a track.
+// Shown only after the big player is closed. A minimized panel still counts as open.
 fn update_mini_player() {
-   let enabled = Options::load().mini_player;
+   let enabled = Options::load().mini_player && !STATE.with_borrow(|s| s.panel_open);
    let track = STATE.with_borrow(|s| {
       s.player.as_ref().filter(|p| enabled && !p.name.is_empty()).map(|p| {
          (
@@ -2115,6 +2128,7 @@ fn render_player_tab(force: bool, _cur_track: String, lyric_idx: Option<usize>) 
          }
          ctrl_wrap.insert(&ctrl_row, None);
          col.insert(&ctrl_wrap, None);
+         manage::attach_player(&col);
       }
 
       let vol = player_opt.as_ref().and_then(|pl| pl.volume).unwrap_or(100);
@@ -2675,9 +2689,8 @@ fn render_playlists_tab(
          if let Ok(hdr) =
             Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center)))
          {
-            if let Ok(t) = txt("Your playlists".to_owned(), TextStyle::Heading, None) {
-               hdr.insert(&t, None);
-            }
+            recs::add_mine(&hdr);
+            recs::add_toggle(&hdr);
             if let Ok(rf) = Node::create(
                TAG_REFRESH_LISTS,
                &Component::Button(Button {
@@ -2694,6 +2707,10 @@ fn render_playlists_tab(
          }
 
          add_account_controls(&col);
+         if !recs::shown() {
+            manage::add_create_row(&col);
+            recs::add_link_row(&col);
+         }
 
          let Ok(scroll) = Node::create(
             TAG_STATIC,
@@ -2702,7 +2719,13 @@ fn render_playlists_tab(
             return;
          };
 
+         if recs::shown() {
+            recs::draw(&scroll);
+         }
          STATE.with_borrow(|s| {
+            if recs::shown() {
+               return;
+            }
             if s.lists_loading && s.lists.is_empty() {
                if let Ok(n) = txt("Loading playlists…".to_owned(), TextStyle::Muted, None) {
                   scroll.insert(&n, None);
@@ -2782,6 +2805,8 @@ fn render_playlists_tab(
             }
             col.insert(&hdr, None);
          }
+         manage::add_edit_row(&col);
+         recs::add_note(&col);
 
          let Ok(scroll) = Node::create(
             TAG_STATIC,
@@ -2845,6 +2870,7 @@ fn render_playlists_tab(
                ) {
                   row.insert(&play_btn, None);
                }
+               manage::add_remove_button(&row, i);
                scroll.insert(&row, None);
             }
          });
@@ -2873,7 +2899,7 @@ struct SpotifyPanel;
    settings: Options,
    grants: [discord_read, http],
    description: "Full Spotify player with Floating/Dialog/Page display modes, search (songs & albums), album art, playlists with covers, synced lyrics, and anti-glitch sliders",
-   version: "0.10.2",
+   version: "0.13.2",
    min_sunbird: "2026.12.27.1829",
    author: "SPIDER & Security camera",
 )]
@@ -2906,6 +2932,7 @@ impl Plugin for SpotifyPanel {
                }
                render_panel(false);
                update_mini_player();
+               manage::tick().await;
                sleep(400).await;
             }
          },
@@ -2976,6 +3003,8 @@ impl Plugin for SpotifyPanel {
          TAG_FINISH_AUTH => finish_auth().await,
          TAG_SIGN_OUT => sign_out().await,
          TAG_SEARCH_REQ => run_search().await,
+         manage::RUN_TAG => manage::run().await,
+         recs::RUN_TAG => recs::run().await,
          TAG_ACTION_CMD => {
             let act = STATE.with_borrow_mut(|s| s.pending_action.take());
             if let Some(a) = act {
@@ -2987,6 +3016,10 @@ impl Plugin for SpotifyPanel {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
+      // recs first: the ranges of manage are open ended.
+      if recs::ui_event(tag, &event) || manage::ui_event(tag, &event) {
+         return;
+      }
       match (tag, event) {
          (TAG_HEADER_BTN, Event::Press) => {
             let is_open = STATE.with_borrow(|s| s.panel_open);
