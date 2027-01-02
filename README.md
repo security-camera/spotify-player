@@ -31,7 +31,7 @@ Playback and search use the Spotify account connected to Discord. Playlists, Lik
 
 The refresh token is stored through Sunbird's `secrets` interface. If the system keyring is unavailable, the sign-in lasts only for the current session.
 
-## Premium functions setup
+## Playlists setup
 
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app. The app owner needs **Spotify Premium**.
 2. Add this redirect URI exactly: `http://127.0.0.1:8888/callback`
