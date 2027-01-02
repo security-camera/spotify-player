@@ -1,6 +1,7 @@
 mod auth;
 mod manage;
 mod recs;
+mod view;
 
 use std::cell::RefCell;
 
@@ -1270,7 +1271,8 @@ async fn load_playlists() {
       owner: String::new(),
       collaborative: false,
       name: "Liked Songs".to_owned(),
-      image: None,
+      // Spotify's own heart cover for this list.
+      image: Some("https://misc.scdn.co/liked-songs/liked-songs-64.png".to_owned()),
       total: 0,
    }];
 
@@ -1960,7 +1962,7 @@ fn render_panel(force: bool) {
    }
 
    render_player_tab(force, cur_track.clone(), lyric_idx);
-   render_lyrics_tab(force, lyrics_ver, lyric_idx);
+   view::render_lyrics(force, lyrics_ver, lyric_idx);
    render_playlists_tab(force, list_view, lists_ver, tracks_ver, search_ver, cur_track);
 }
 
@@ -2347,78 +2349,6 @@ fn render_player_tab(force: bool, _cur_track: String, lyric_idx: Option<usize>) 
    });
 }
 
-fn render_lyrics_tab(force: bool, lyrics_ver: u64, lyric_idx: Option<usize>) {
-   let need = STATE.with_borrow(|s| {
-      let Some(p) = &s.panel else { return false };
-      force
-         || p.lyrics_body.is_none()
-         || p.built_lyrics_ver != lyrics_ver
-         || p.built_lyric_idx != lyric_idx
-   });
-   if !need {
-      return;
-   }
-
-   let Ok(col) = Node::create(
-      TAG_STATIC,
-      &Component::Column(stack(Space::Xs, Align::Stretch)),
-   ) else {
-      return;
-   };
-
-   if let Ok(hdr) = txt("LYRICS".to_owned(), TextStyle::Label, Some(0x1D_B954)) {
-      col.insert(&hdr, None);
-   }
-
-   STATE.with_borrow(|s| {
-      if s.lyrics_loading {
-         if let Ok(n) = txt("Loading lyrics…".to_owned(), TextStyle::Muted, None) {
-            col.insert(&n, None);
-         }
-      } else if s.lyrics_lines.is_empty() {
-         if let Ok(n) = txt(
-            "No synced lyrics found.".to_owned(),
-            TextStyle::Muted,
-            None,
-         ) {
-            col.insert(&n, None);
-         }
-      } else {
-         let total = s.lyrics_lines.len();
-         let center = lyric_idx.unwrap_or(0);
-         let start = center.saturating_sub(2);
-         let end = (start + 5).min(total);
-         let start = end.saturating_sub(5);
-         for i in start..end {
-            let line = &s.lyrics_lines[i];
-            let text = if line.text.is_empty() {
-               "♪".to_owned()
-            } else {
-               truncate(&line.text, 52)
-            };
-            let is_cur = lyric_idx == Some(i);
-            let style = if is_cur {
-               TextStyle::Body
-            } else {
-               TextStyle::Muted
-            };
-            let color = if is_cur { Some(0x1D_B954) } else { None };
-            if let Ok(n) = txt(text, style, color) {
-               col.insert(&n, None);
-            }
-         }
-      }
-   });
-
-   STATE.with_borrow_mut(|s| {
-      if let Some(p) = &mut s.panel {
-         swap_lyrics(p, col);
-         p.built_lyrics_ver = lyrics_ver;
-         p.built_lyric_idx = lyric_idx;
-      }
-   });
-}
-
 fn small_button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
    Node::create(
       tag,
@@ -2581,12 +2511,25 @@ fn render_playlists_tab(
                TAG_STATIC,
                &Component::Column(stack(Space::Xs, Align::Stretch)),
             ) {
+               // Songs and albums are paged as one list.
+               let size = view::page_size(view::SEARCH_RESERVED);
+               let (key, songs, len) = STATE.with_borrow(|s| {
+                  let first_uri = s.search_tracks.first().map(|t| t.uri.as_str()).unwrap_or("");
+                  (
+                     format!("{}{first_uri}", s.search_query),
+                     s.search_tracks.len(),
+                     s.search_tracks.len() + s.search_albums.len(),
+                  )
+               });
+               let first = view::offset(true, &key, len, size);
+               view::add_arrows(&col, true, first, len, size);
+               let end = (first + size).min(len);
                STATE.with_borrow(|s| {
-                  if !s.search_tracks.is_empty() {
+                  if first < songs {
                      if let Ok(h) = txt("Songs".to_owned(), TextStyle::Label, Some(0xFF1D_B954)) {
                         sr_scroll.insert(&h, None);
                      }
-                     for (i, t) in s.search_tracks.iter().enumerate() {
+                     for (i, t) in s.search_tracks.iter().enumerate().skip(first).take(size) {
                         let Ok(row) = Node::create(
                            TAG_STATIC,
                            &Component::Row(stack(Space::Sm, Align::Center)),
@@ -2629,11 +2572,12 @@ fn render_playlists_tab(
                         sr_scroll.insert(&row, None);
                      }
                   }
-                  if !s.search_albums.is_empty() {
+                  if end > songs {
                      if let Ok(h) = txt("Albums".to_owned(), TextStyle::Label, Some(0xFF1D_B954)) {
                         sr_scroll.insert(&h, None);
                      }
-                     for (i, a) in s.search_albums.iter().enumerate() {
+                     let albums = s.search_albums.iter().enumerate().take(end - songs);
+                     for (i, a) in albums.skip(first.saturating_sub(songs)) {
                         let Ok(row) = Node::create(
                            TAG_STATIC,
                            &Component::Row(stack(Space::Sm, Align::Center)),
@@ -2808,12 +2752,17 @@ fn render_playlists_tab(
          manage::add_edit_row(&col);
          recs::add_note(&col);
 
+         let size = view::page_size(view::TRACKS_RESERVED);
+         let (key, len) = STATE.with_borrow(|s| {
+            (format!("{:?}{}", s.active_list_uri, s.active_list_name), s.tracks.len())
+         });
+         // While loading there are no tracks yet, which keeps the offset at zero.
+         let first = view::offset(false, &key, len, size);
+         view::add_arrows(&col, false, first, len, size);
+
          let Ok(scroll) = Node::create(
             TAG_STATIC,
-            &Component::Scroll(sunbird::plugin::ui::Scroll {
-               max_height: Some(470),
-               columns: 1,
-            }),
+            &Component::Column(stack(Space::Xs, Align::Stretch)),
          ) else {
             return;
          };
@@ -2825,7 +2774,7 @@ fn render_playlists_tab(
                   scroll.insert(&n, None);
                }
             }
-            for (i, t) in s.tracks.iter().enumerate() {
+            for (i, t) in s.tracks.iter().enumerate().skip(first).take(size) {
                let is_cur = !playing_uri.is_empty() && t.uri == playing_uri;
                let Ok(row) = Node::create(
                   TAG_STATIC,
@@ -2899,7 +2848,7 @@ struct SpotifyPanel;
    settings: Options,
    grants: [discord_read, http],
    description: "Full Spotify player with Floating/Dialog/Page display modes, search (songs & albums), album art, playlists with covers, synced lyrics, and anti-glitch sliders",
-   version: "0.13.2",
+   version: "0.14.0",
    min_sunbird: "2026.12.27.1829",
    author: "SPIDER & Security camera",
 )]
@@ -3003,6 +2952,7 @@ impl Plugin for SpotifyPanel {
          TAG_FINISH_AUTH => finish_auth().await,
          TAG_SIGN_OUT => sign_out().await,
          TAG_SEARCH_REQ => run_search().await,
+         view::RUN_TAG => view::seek(id).await,
          manage::RUN_TAG => manage::run().await,
          recs::RUN_TAG => recs::run().await,
          TAG_ACTION_CMD => {
@@ -3017,7 +2967,7 @@ impl Plugin for SpotifyPanel {
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       // recs first: the ranges of manage are open ended.
-      if recs::ui_event(tag, &event) || manage::ui_event(tag, &event) {
+      if view::ui_event(tag, &event) || recs::ui_event(tag, &event) || manage::ui_event(tag, &event) {
          return;
       }
       match (tag, event) {
